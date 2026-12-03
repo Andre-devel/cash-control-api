@@ -3,8 +3,10 @@ package com.cashcontrol.api.service.fatura;
 import com.cashcontrol.api.service.MerchantKey;
 
 import java.math.BigDecimal;
+import java.text.Normalizer;
 import java.time.LocalDate;
 import java.util.Locale;
+import java.util.regex.Pattern;
 
 /**
  * Uma linha de lançamento lida da fatura, ainda crua: sem categoria e sem
@@ -49,11 +51,19 @@ public record ParsedFaturaRow(
 
     /**
      * Crédito que é o pagamento da fatura anterior ("PAGTO DEBITO AUTOMATICO", "PAGAMENTO
-     * FATURA"). Qualquer outro crédito é estorno; se a regra errar, a linha aparece como
-     * estorno na prévia e o usuário a desmarca.
+     * FATURA" e, na Pluggy, "deb aut parcial"). Qualquer outro crédito é estorno; se a regra
+     * errar, a linha aparece como estorno na prévia e o usuário a desmarca.
      */
     public boolean isInvoicePayment() {
-        String lower = description.toLowerCase(Locale.ROOT);
-        return signedAmount.signum() > 0 && (lower.contains("pagto") || lower.contains("pagamento"));
+        if (signedAmount.signum() <= 0) {
+            return false;
+        }
+        String plain = DIACRITICS.matcher(Normalizer.normalize(description, Normalizer.Form.NFD)).replaceAll("")
+                .toLowerCase(Locale.ROOT);
+        return plain.contains("pagto") || plain.contains("pagamento") || AUTOMATIC_DEBIT.matcher(plain).find();
     }
+
+    private static final Pattern DIACRITICS = Pattern.compile("\\p{M}+");
+    /** "deb aut", "deb. aut.", "debito automatico", "débito aut parcial". */
+    private static final Pattern AUTOMATIC_DEBIT = Pattern.compile("\\bdeb(ito)?\\.?\\s*aut");
 }
