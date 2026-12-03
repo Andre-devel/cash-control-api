@@ -257,6 +257,38 @@ class BankPendingCardIntegrationTest {
     }
 
     @Test
+    void chargeThatArrivesWithTheBillId_ofTheLatestClosedBill_entersTheQueue() {
+        // O Inter entrega a compra já com o billId da fatura; a anterior a ela fica de fora.
+        when(pluggyClient.listBills(externalAccountId)).thenReturn(List.of(
+                new PluggyBill("bill-09", Instant.parse("2026-10-07T00:00:00Z"), new BigDecimal("300.00")),
+                new PluggyBill("bill-10", Instant.parse("2026-11-07T00:00:00Z"), new BigDecimal("500.00"))));
+        charge("c1", "ANTHROPIC CLAUDE SUB", "550.00", "POSTED", NEW, null, null, null, "bill-10");
+        charge("c2", "TOKIO MARINE AUTO", "99.76", "POSTED", NEW, null, null, null, "bill-09");
+
+        assertThat(enqueue()).isEqualTo(1);
+        assertThat(bankPendingService.list(userId)).extracting(item -> item.row().amount())
+                .usingElementComparator(BigDecimal::compareTo).containsExactly(new BigDecimal("550.00"));
+    }
+
+    @Test
+    void pendingCharge_thatSettlesAfterTheNextSync_entersOnALaterSweep() {
+        charge("c1", "UBER *TRIP", "25.00", "PENDING", NEW, null, null, null);
+        assertThat(bankPendingService.enqueueCard(userId, cardId, SINCE, NEW)).isZero();
+
+        // Liquidou depois de outra sincronização: o createdAt não muda e já está antes do corte dela.
+        bank.clear();
+        charge("c1", "UBER *TRIP", "25.00", "POSTED", NEW, null, null, null);
+        Instant nextSync = NEW.plusSeconds(3600);
+        assertThat(bankPendingService.enqueueCard(userId, cardId, nextSync, nextSync.plusSeconds(2 * 86_400)))
+                .isEqualTo(1);
+
+        // Fora da janela do cartão ela não entra mais (apagada da fila para a chave não impedir).
+        jdbcTemplate.update("DELETE FROM bank_pending_transactions WHERE user_id = ?", userId);
+        assertThat(bankPendingService.enqueueCard(userId, cardId, nextSync,
+                NEW.plus(BankPendingService.CARD_LOOKBACK).plusSeconds(60))).isZero();
+    }
+
+    @Test
     void cardWithoutLink_doesNotEnter() {
         jdbcTemplate.update("UPDATE bank_connection_accounts SET credit_card_id = NULL WHERE connection_id = ?", connectionId);
         charge("c1", "PADARIA", "12.00", "POSTED", NEW, null, null, null);
@@ -277,9 +309,14 @@ class BankPendingCardIntegrationTest {
     /** Lançamento da fatura atual (sem billId), como a Pluggy devolve: meia-noite de Brasília. */
     private void charge(String id, String description, String amount, String status, Instant createdAt,
                         Integer number, Integer total, String purchaseDate) {
+        charge(id, description, amount, status, createdAt, number, total, purchaseDate, null);
+    }
+
+    private void charge(String id, String description, String amount, String status, Instant createdAt,
+                        Integer number, Integer total, String purchaseDate, String billId) {
         bank.add(new PluggyTransaction(id, description, new BigDecimal(amount), "DEBIT", status,
                 Instant.parse("2026-11-03T03:00:00Z"),
-                new CreditCardMetadata("7866", null, number, total,
+                new CreditCardMetadata("7866", billId, number, total,
                         purchaseDate == null ? null : Instant.parse(purchaseDate + "T00:00:00Z")),
                 createdAt));
     }

@@ -92,6 +92,12 @@ public class BankPendingService {
     static final Duration ACTION_TOKEN_LIFETIME = Duration.ofDays(7);
     /** Sem o corte no evento, só o que chegou na Pluggy no último dia — nunca o histórico todo. */
     private static final Duration DEFAULT_LOOKBACK = Duration.ofDays(1);
+    /**
+     * O cartão olha sempre pelo menos esse tanto para trás, além do corte do evento: a compra chega
+     * {@code PENDING} e só liquida dias depois, sem mudar o {@code createdAt}; cortando só pela
+     * última sincronização, ela já estaria fora quando liquidasse. A chave impede a segunda entrada.
+     */
+    public static final Duration CARD_LOOKBACK = Duration.ofDays(10);
     private static final ZoneId BANK_ZONE = ZoneId.of("America/Sao_Paulo");
     private static final JsonMapper JSON = JsonMapper.builder().build();
     private static final Set<TransactionType> MOVEMENT_TYPES = Set.of(TransactionType.TRANSFER, TransactionType.INVOICE_PAYMENT);
@@ -183,7 +189,8 @@ public class BankPendingService {
     }
 
     /**
-     * O mesmo para a fatura atual do cartão vinculado. A chave é a do {@code FaturaRowHasher}, a
+     * O mesmo para a fatura atual e a última fechada do cartão vinculado, olhando pelo menos
+     * {@link #CARD_LOOKBACK} para trás (veja {@link PluggyFaturaSource#fetchCurrentSince}). A chave é a do {@code FaturaRowHasher}, a
      * mesma da prévia da fatura, então o que o diálogo "Buscar do banco" já importou (item de
      * fatura com a chave) não entra, e o que entrar aqui e for importado por lá sai da fila.
      *
@@ -191,9 +198,11 @@ public class BankPendingService {
      */
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public int enqueueCard(UUID userId, UUID creditCardId, Instant createdAtFrom, Instant receivedAt) {
-        Instant since = createdAtFrom != null ? createdAtFrom : receivedAt.minus(DEFAULT_LOOKBACK);
+        Instant floor = receivedAt.minus(CARD_LOOKBACK);
+        Instant since = createdAtFrom != null && createdAtFrom.isBefore(floor) ? createdAtFrom : floor;
         List<CardCharge> charges = pluggyFaturaSource.fetchCurrentSince(creditCardId, userId, since);
         if (charges.isEmpty()) {
+            log.info("Bank pending: no settled card charge since {} for credit card {}", since, creditCardId);
             return 0;
         }
         List<String> refs = charges.stream().map(charge -> charge.key().externalRef()).toList();

@@ -125,40 +125,57 @@ public class PluggyFaturaSource {
     public record CardCharge(String cardLast4, RowKey key, ParsedFaturaRow row, LocalDate postedOn) {}
 
     /**
-     * O que entrou na fatura atual do cartão vinculado desde {@code since} (pelo {@code createdAt}
-     * da Pluggy), já liquidado. A compra {@code PENDING} fica de fora: ao liquidar ela pode trocar
-     * de id e de valor, e entra na varredura seguinte. O pagamento da fatura anterior também fica
-     * de fora, como na prévia.
+     * O que entrou desde {@code since} (pelo {@code createdAt} da Pluggy) na fatura atual e na
+     * última fechada do cartão vinculado, já liquidado. O pagamento da fatura anterior fica de fora,
+     * como na prévia.
      *
-     * <p>A chave é calculada sobre a fatura atual inteira, pendentes inclusive, e não só sobre o
-     * que é devolvido: o ordinal conta as linhas idênticas da seção, e contar num subconjunto
-     * daria chave diferente da que o diálogo "Buscar do banco" mostra para a mesma linha.
+     * <p>A última fechada entra porque há banco (o Inter, pelo Open Finance) que já entrega a compra
+     * com o {@code billId} da fatura em que ela vai cair: lendo só a fatura atual (sem
+     * {@code billId}), ela nunca entrava. A compra {@code PENDING} fica de fora, pois ao liquidar
+     * ela pode trocar de valor; o {@code createdAt} não muda quando ela liquida, então quem chama
+     * precisa olhar para trás o bastante para a varredura seguinte ainda alcançá-la.
+     *
+     * <p>A chave de cada linha é calculada sobre a fatura dela inteira, pendentes inclusive, e não
+     * só sobre o que é devolvido: o ordinal conta as linhas idênticas da seção, e contar num
+     * subconjunto daria chave diferente da que o diálogo "Buscar do banco" mostra para a mesma linha.
      */
     public List<CardCharge> fetchCurrentSince(UUID creditCardId, UUID userId, Instant since) {
         BankConnectionAccount link = requireLink(creditCardId, userId);
+        List<PluggyTransaction> transactions = pluggyClient.listTransactions(link.getExternalAccountId());
+        List<String> billIds = new ArrayList<>();
+        billIds.add(OPEN_BILL_ID);
+        closedBills(link).stream().findFirst().ifPresent(latest -> billIds.add(latest.id()));
+
         List<CardCharge> charges = new ArrayList<>();
-        linesBySection(link, OPEN_BILL_ID).forEach((last4, lines) -> {
-            List<Line> expenses = lines.stream().filter(line -> !line.row().isInvoicePayment()).toList();
-            List<RowKey> keys = rowHasher.hashAll(last4, expenses.stream().map(Line::row).toList());
-            for (int i = 0; i < expenses.size(); i++) {
-                PluggyTransaction tx = expenses.get(i).tx();
-                if ("POSTED".equals(tx.status()) && tx.createdAt() != null && !tx.createdAt().isBefore(since)) {
-                    charges.add(new CardCharge(last4, keys.get(i), expenses.get(i).row(), dateOf(tx)));
+        for (String billId : billIds) {
+            linesBySection(transactions, link, billId).forEach((last4, lines) -> {
+                List<Line> expenses = lines.stream().filter(line -> !line.row().isInvoicePayment()).toList();
+                List<RowKey> keys = rowHasher.hashAll(last4, expenses.stream().map(Line::row).toList());
+                for (int i = 0; i < expenses.size(); i++) {
+                    PluggyTransaction tx = expenses.get(i).tx();
+                    if ("POSTED".equals(tx.status()) && tx.createdAt() != null && !tx.createdAt().isBefore(since)) {
+                        charges.add(new CardCharge(last4, keys.get(i), expenses.get(i).row(), dateOf(tx)));
+                    }
                 }
-            }
-        });
+            });
+        }
         return charges;
     }
 
     private record Line(PluggyTransaction tx, ParsedFaturaRow row) {}
 
+    private Map<String, List<Line>> linesBySection(BankConnectionAccount link, String billId) {
+        return linesBySection(pluggyClient.listTransactions(link.getExternalAccountId()), link, billId);
+    }
+
     /**
      * Os lançamentos da fatura {@code billId} por final de cartão, na ordem da prévia. A fatura
      * atual ({@link #OPEN_BILL_ID}) traz os que ainda não têm fatura, pendentes inclusive.
      */
-    private Map<String, List<Line>> linesBySection(BankConnectionAccount link, String billId) {
+    private Map<String, List<Line>> linesBySection(List<PluggyTransaction> transactions, BankConnectionAccount link,
+                                                   String billId) {
         boolean open = OPEN_BILL_ID.equals(billId);
-        List<PluggyTransaction> rows = pluggyClient.listTransactions(link.getExternalAccountId()).stream()
+        List<PluggyTransaction> rows = transactions.stream()
                 .filter(tx -> tx.date() != null && tx.amount() != null && tx.creditCardMetadata() != null)
                 .filter(tx -> open
                         ? tx.creditCardMetadata().billId() == null
